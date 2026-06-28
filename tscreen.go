@@ -86,6 +86,15 @@ func NewTerminfoScreenFromTtyTerminfo(tty Tty, ti *terminfo.Terminfo) (s Screen,
 
 	t := &tScreen{ti: ti, tty: tty}
 
+	// clr_eol (erase to end of line). Terminfo here doesn't carry the `el`
+	// capability, but every ECMA-48 / ANSI terminal uses CSI K; detect those
+	// from the (CSI-based) clear capability or the XTerm-like flag. When set,
+	// draw() erases trailing blank cells instead of writing spaces, so a blank
+	// line tail is left erased rather than space-filled.
+	if ti.XTermLike || strings.HasPrefix(ti.Clear, "\x1b[") {
+		t.clrEol = "\x1b[K"
+	}
+
 	if len(ti.Mouse) > 0 {
 		t.mouse = []byte(ti.Mouse)
 	}
@@ -131,6 +140,7 @@ type tScreen struct {
 	cy             int
 	mouse          []byte
 	clear          bool
+	clrEol         string // clr_eol (CSI K), used to erase blank line tails
 	cursorx        int
 	cursory        int
 	acs            map[rune]string
@@ -767,7 +777,22 @@ func (t *tScreen) draw() {
 	}
 
 	for y := 0; y < t.h; y++ {
-		for x := 0; x < t.w; x++ {
+		// Erase, rather than space-fill, a dirty trailing run of blank cells:
+		// emit clr_eol so those cells are left *erased* in the terminal. This
+		// avoids baking trailing whitespace into the line (which a terminal
+		// mouse-copy would otherwise capture) and the redundant screen-of-spaces
+		// written after a clear. The run must reach the right edge and contain a
+		// dirty cell; otherwise we draw normally (clean cells are skipped anyway).
+		eol := t.w
+		if t.clrEol != "" {
+			for eol > 0 && t.cellErasable(eol-1, y) {
+				eol--
+			}
+			if eol == t.w || !t.rowTailDirty(eol, y) {
+				eol = t.w
+			}
+		}
+		for x := 0; x < eol; x++ {
 			width := t.drawCell(x, y)
 			if width > 1 {
 				if x+1 < t.w {
@@ -779,12 +804,57 @@ func (t *tScreen) draw() {
 			}
 			x += width - 1
 		}
+		if eol < t.w {
+			t.eraseLine(eol, y)
+		}
 	}
 
 	// restore the cursor
 	t.showCursor()
 
 	_, _ = t.buf.WriteTo(t.tty)
+}
+
+// cellErasable reports whether cell (x,y) would render identically to an erased
+// cell: a single-width space in the default (unstyled) background. Only such
+// cells are safe to leave to clr_eol, which erases with the current background.
+func (t *tScreen) cellErasable(x, y int) bool {
+	str, style, width := t.cells.Get(x, y)
+	if width != 1 || (str != " " && str != "") {
+		return false
+	}
+	if style == StyleDefault {
+		return true
+	}
+	return style.fg == ColorDefault && style.bg == ColorDefault &&
+		style.attrs == AttrNone && style.url == "" &&
+		style.ulStyle == UnderlineStyleNone
+}
+
+// rowTailDirty reports whether any cell from x to the end of row y is dirty.
+func (t *tScreen) rowTailDirty(x, y int) bool {
+	for ; x < t.w; x++ {
+		if t.cells.Dirty(x, y) {
+			return true
+		}
+	}
+	return false
+}
+
+// eraseLine erases from (x,y) to the end of the row with clr_eol and marks those
+// cells clean. The style is reset to the default first so the erase clears with
+// the default background.
+func (t *tScreen) eraseLine(x, y int) {
+	t.TPuts(t.ti.TGoto(x, y))
+	t.cx, t.cy = x, y
+	t.TPuts(t.ti.AttrOff)
+	t.TPuts(t.exitUrl)
+	_ = t.sendFgBg(t.style.fg, t.style.bg, AttrNone)
+	t.curstyle = styleInvalid
+	t.TPuts(t.clrEol)
+	for ix := x; ix < t.w; ix++ {
+		t.cells.SetDirty(ix, y, false)
+	}
 }
 
 func (t *tScreen) EnableMouse(flags ...MouseFlags) {
