@@ -124,9 +124,14 @@ func (ip *inputProcessor) escTimeout() {
 	defer ip.l.Unlock()
 	if ip.state == inpStateEsc && ip.expire.Before(time.Now()) {
 		// post it
+		doubled := ip.escaped // a second ESC was seen (ESC ESC with nothing after)
 		ip.state = inpStateInit
 		ip.escaped = false
 		ip.post(NewEventKey(KeyEsc, 0, ModNone))
+		if doubled {
+			// A trailing ESC ESC is two Esc presses, not Alt+Esc: emit the second.
+			ip.post(NewEventKey(KeyEsc, 0, ModNone))
+		}
 	}
 }
 
@@ -489,6 +494,16 @@ func (ip *inputProcessor) scan() {
 				if r == '\x1b' {
 					// leading ESC to capture alt
 					ip.escaped = true
+					// If this doubled ESC is the last byte available, it cannot be
+					// an Alt-prefixed sequence (nothing follows it), so arm the
+					// disambiguation timer just like a lone ESC. On timeout it is
+					// flushed as two Esc key presses rather than being stranded in
+					// the escape state forever. A byte arriving before the timer
+					// still forms Alt+<key> as usual.
+					if len(ip.buf) == 0 && ip.nested == nil {
+						ip.expire = time.Now().Add(time.Millisecond * 50)
+						ip.timer = time.AfterFunc(time.Millisecond*60, ip.escTimeout)
+					}
 				} else {
 					// treat as alt-key ... legacy emulators only (no CSI-u or other)
 					ip.state = inpStateInit
