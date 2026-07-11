@@ -802,6 +802,13 @@ func (t *tScreen) draw() {
 					t.cells.SetDirty(x+1, y, true)
 				}
 			}
+			if width < 1 {
+				// CellBuffer.Get reports width 0 for coordinates outside the
+				// buffer (e.g. drawing while disengaged, when the buffer is
+				// 0x0 but w/h still hold the old size); stepping by width-1
+				// would loop forever on the same cell.
+				width = 1
+			}
 			x += width - 1
 		}
 		if eol < t.w {
