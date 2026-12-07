@@ -173,6 +173,7 @@ type tScreen struct {
 	cursorColor    Color
 	cursorRGB      string
 	cursorFg       string
+	sentCursor     cursorState // cursor as the last frame left it on the terminal
 	saved          *term.State
 	stopQ          chan struct{}
 	eventQ         chan Event
@@ -664,6 +665,63 @@ func (t *tScreen) SetCursor(cs CursorStyle, cc Color) {
 	t.Unlock()
 }
 
+// cursorState records what a frame told the terminal about the cursor, so the
+// next frame can tell whether anything about it has to be said again.
+type cursorState struct {
+	valid   bool // false when the terminal's state is unknown
+	visible bool
+	x, y    int
+	style   CursorStyle
+	color   Color
+}
+
+// wantCursor is the cursor state the next frame should leave on the terminal.
+func (t *tScreen) wantCursor() cursorState {
+	x, y := t.cursorx, t.cursory
+	w, h := t.cells.Size()
+	c := cursorState{valid: true, style: t.cursorStyle, color: t.cursorColor}
+	if x >= 0 && y >= 0 && x < w && y < h {
+		c.visible, c.x, c.y = true, x, y
+	}
+	return c
+}
+
+// anyDirty reports whether drawing would emit any cell. It walks the cells the
+// way draw does: the column after a wide cell is kept dirty on purpose and is
+// never drawn itself, so it must not count.
+func (t *tScreen) anyDirty() bool {
+	for y := 0; y < t.h; y++ {
+		for x := 0; x < t.w; x++ {
+			if t.cells.Dirty(x, y) {
+				return true
+			}
+			if _, _, width := t.cells.Get(x, y); width > 1 {
+				x += width - 1
+			}
+		}
+	}
+	return false
+}
+
+// drawCursorOnly handles a frame that changes no cell, and reports whether it
+// did. Such a frame needs none of the protection a redraw does (synchronized
+// update, hiding the cursor while it moves between cells), so it sends just the
+// new cursor address, or nothing if the cursor has not moved. Anything else
+// about the cursor changing (visibility, shape, color) is left to a full frame.
+func (t *tScreen) drawCursorOnly() bool {
+	want, sent := t.wantCursor(), t.sentCursor
+	if t.clear || !sent.valid || want.visible != sent.visible ||
+		want.style != sent.style || want.color != sent.color || t.anyDirty() {
+		return false
+	}
+	if want.visible && (want.x != sent.x || want.y != sent.y) {
+		t.TPuts(t.ti.TGoto(want.x, want.y))
+		t.cx, t.cy = want.x, want.y
+		t.sentCursor = want
+	}
+	return true
+}
+
 func (t *tScreen) HideCursor() {
 	t.ShowCursor(-1, -1)
 }
@@ -755,6 +813,16 @@ func (t *tScreen) hideCursor() {
 }
 
 func (t *tScreen) draw() {
+	if t.drawCursorOnly() {
+		return
+	}
+	// The fallback hideCursor parks the cursor instead of hiding it, so a
+	// later frame cannot assume where it is.
+	defer func(want cursorState) {
+		want.valid = want.visible || t.ti.HideCursor != ""
+		t.sentCursor = want
+	}(t.wantCursor())
+
 	// clobber cursor position, because we're going to change it all
 	t.cx = -1
 	t.cy = -1
@@ -1238,6 +1306,7 @@ func (t *tScreen) Tty() (Tty, bool) {
 func (t *tScreen) engage() error {
 	t.Lock()
 	defer t.Unlock()
+	t.sentCursor = cursorState{} // whoever had the terminal may have changed it
 	if t.tty == nil {
 		return ErrNoScreen
 	}
@@ -1297,6 +1366,7 @@ func (t *tScreen) engage() error {
 func (t *tScreen) disengage() {
 
 	t.Lock()
+	t.sentCursor = cursorState{}
 	if !t.running {
 		t.Unlock()
 		return
