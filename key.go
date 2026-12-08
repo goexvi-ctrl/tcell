@@ -292,11 +292,6 @@ func NewEventKey(k Key, ch rune, mod ModMask) *EventKey {
 		}
 	}
 
-	// Backspace2 is just another name for backspace.
-	if k == KeyBackspace2 {
-		k = KeyBackspace
-	}
-
 	// Shift-Tab should be Backtab.
 	if k == KeyTab && (mod&ModShift) != 0 {
 		k = KeyBacktab
@@ -522,6 +517,7 @@ const (
 	KeyEscape    = KeyESC
 	KeyEnter     = KeyCR
 
-	// NB: This key will be translated to KeyBackspace
+	// KeyBackspace2 is DEL (0x7F), what the Backspace key sends on most
+	// terminals.  It is kept apart from KeyBackspace (^H, 0x08).
 	KeyBackspace2 = KeyDEL
 )

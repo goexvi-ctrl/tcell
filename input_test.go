@@ -65,3 +65,34 @@ func TestEscDuringSs3ResetsParser(t *testing.T) {
 		t.Errorf("expected KeyDown, got key=%v rune=%v mod=%v", got.Key(), got.Rune(), got.Modifiers())
 	}
 }
+
+// TestBackspaceAndDelAreDistinct verifies that ^H (0x08) and DEL (0x7F) are
+// reported as different keys: KeyBackspace and KeyBackspace2.  Editors such
+// as vi treat them differently (^H moves left; DEL is the erase character).
+func TestBackspaceAndDelAreDistinct(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want Key
+	}{
+		{"ctrl-h", "\x08", KeyBackspace},
+		{"del", "\x7f", KeyBackspace2},
+		{"kitty backspace", "\x1b[127u", KeyBackspace2},
+		{"modifyOtherKeys ctrl-h", "\x1b[27;5;8~", KeyBackspace},
+		{"modifyOtherKeys del", "\x1b[27;5;127~", KeyBackspace2},
+		{"win32 backspace", "\x1b[8;14;8;1;0;1_", KeyBackspace2},
+	}
+	for _, c := range cases {
+		evch := make(chan Event, 10)
+		ip := NewInputProcessor(evch)
+		ip.ScanUTF8([]byte(c.in))
+		got := firstKey(evch)
+		if got == nil {
+			t.Errorf("%s: expected a key event, got none", c.name)
+			continue
+		}
+		if got.Key() != c.want {
+			t.Errorf("%s: got key=%v (%q), want %v", c.name, got.Key(), got.Name(), c.want)
+		}
+	}
+}

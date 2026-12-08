@@ -286,7 +286,7 @@ var csiUKeys = map[int]keyMap{
 	27:    {Key: KeyESC},
 	9:     {Key: KeyTAB},
 	13:    {Key: KeyEnter},
-	127:   {Key: KeyBS},
+	127:   {Key: KeyDEL},
 	57358: {Key: KeyCapsLock},
 	57359: {Key: KeyScrollLock},
 	57360: {Key: KeyNumLock},
@@ -447,8 +447,12 @@ func (ip *inputProcessor) scan() {
 				}
 			case '\t':
 				ip.post(NewEventKey(KeyTab, 0, ModNone))
-			case '\b', '\x7F':
+			case '\b':
 				ip.post(NewEventKey(KeyBackspace, 0, ModNone))
+			case '\x7F':
+				// DEL is what the Backspace key sends on most terminals;
+				// keep it apart from ^H so applications can tell them apart.
+				ip.post(NewEventKey(KeyBackspace2, 0, ModNone))
 			case '\r':
 				ip.post(NewEventKey(KeyEnter, 0, ModNone))
 			default:
@@ -758,6 +762,10 @@ func (ip *inputProcessor) handleWinKey(P []int) {
 	if k1, ok := winKeys[P[0]]; ok {
 		chr = 0
 		key = k1
+		if key == KeyBackspace {
+			// The Backspace key: DEL, as it is on a tty, not ^H.
+			key = KeyBackspace2
+		}
 	} else if chr == 0 && P[0] >= 0x30 && P[0] <= 0x39 {
 		chr = rune(P[0])
 	} else if chr < ' ' && P[0] >= 0x41 && P[0] <= 0x5a {
