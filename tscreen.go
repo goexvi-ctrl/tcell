@@ -192,7 +192,7 @@ type tScreen struct {
 	enableCsiU     string
 	disableCsiU    string
 	disableEmojiWA bool // if true don't try to workaround emoji bugs
-	input          InputProcessor
+	input          *inputProcessor
 
 	sync.Mutex
 }
@@ -242,7 +242,7 @@ func (t *tScreen) Init() error {
 
 	t.quit = make(chan struct{})
 	t.eventQ = make(chan Event, 256)
-	t.input = NewInputProcessor(t.eventQ)
+	t.input = newInputProcessor(t.eventQ)
 
 	t.Lock()
 	t.cx = -1
@@ -1147,15 +1147,25 @@ func (t *tScreen) scanInput(buf *bytes.Buffer) {
 	// returns ErrShortSrc instead of ErrInvalidUTF8 for incomplete multi-byte codepoints.
 	const atEOF = false
 
+	// The input processor gets the whole read at once: it needs to see
+	// whether anything came right after an escape sequence.
+	var out []byte
+	utf := make([]byte, 128)
 	for buf.Len() > 0 {
-		utf := make([]byte, min(8, max(buf.Len()*2, 128)))
 		nOut, nIn, e := t.decoder.Transform(utf, buf.Bytes(), atEOF)
+		out = append(out, utf[:nOut]...)
 		_ = buf.Next(nIn)
-		t.input.ScanUTF8(utf[:nOut])
 		if e == transform.ErrShortSrc {
-			return
+			break
+		}
+		if e != nil && e != transform.ErrShortDst || nIn == 0 {
+			// The decoder stops at a byte it cannot take and never gets
+			// past it.  Hand the byte on as it is; ScanUTF8 reports it as
+			// a raw byte.
+			out = append(out, buf.Next(1)...)
 		}
 	}
+	t.input.ScanUTF8(out)
 }
 
 func (t *tScreen) mainLoop(stopQ chan struct{}) {
@@ -1203,13 +1213,27 @@ func (t *tScreen) inputLoop(stopQ chan struct{}) {
 			if running {
 				select {
 				case t.eventQ <- NewEventError(e):
+				case <-stopQ:
 				case <-t.quit:
 				}
 			}
 			return
 		}
 		if n > 0 {
-			t.keychan <- chunk[:n]
+			// Input is kept while there is room, for a later Resume.  When
+			// there is none, mainLoop may have stopped reading it.
+			select {
+			case t.keychan <- chunk[:n]:
+				continue
+			default:
+			}
+			select {
+			case t.keychan <- chunk[:n]:
+			case <-stopQ:
+				return
+			case <-t.quit:
+				return
+			}
 		}
 	}
 }
@@ -1328,6 +1352,7 @@ func (t *tScreen) engage() error {
 	}
 	stopQ := make(chan struct{})
 	t.stopQ = stopQ
+	t.input.setStop(stopQ)
 	t.enableMouse(t.mouseFlags)
 	t.enablePasting(t.pasteEnabled)
 	if t.focusEnabled {

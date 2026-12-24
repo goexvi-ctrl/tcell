@@ -43,14 +43,23 @@ const (
 	inpStateEsc
 	inpStateCsi // control sequence introducer
 	inpStateOsc // operating system command
-	inpStateDcs // device control string
-	inpStateSos // start of string (unused)
-	inpStatePm  // privacy message (unused)
-	inpStateApc // application program command
-	inpStateSt  // string terminator
-	inpStateSs2 // single shift 2
+	inpStateSt  // string terminator: an ESC inside an OSC
 	inpStateSs3 // single shift 3
 	inpStateLFK // linux F-key (not ECMA-48 compliant - bogus CSI)
+)
+
+// RawByteBase is added to an input byte that is not part of a valid UTF-8
+// character (0x80..0xFF) to form the rune of its key event, 0x10FF80..0x10FFFF:
+// the application can tell such a byte from a character, and get it back.
+const RawByteBase rune = 0x10FF00
+
+// How long an unfinished sequence is held before its bytes are given back as
+// keys (see giveBack).  A person can type the start of a sequence, so that is
+// short.  Once a parameter has been read the sequence is all but certainly
+// the terminal's, and a slow line gets more time to deliver the rest.
+const (
+	seqStartWait = 50 * time.Millisecond
+	seqParamWait = 500 * time.Millisecond
 )
 
 type InputProcessor interface {
@@ -60,6 +69,10 @@ type InputProcessor interface {
 }
 
 func NewInputProcessor(eq chan<- Event) InputProcessor {
+	return newInputProcessor(eq)
+}
+
+func newInputProcessor(eq chan<- Event) *inputProcessor {
 	return &inputProcessor{
 		evch: eq,
 		buf:  make([]rune, 0, 128),
@@ -70,20 +83,20 @@ type inputProcessor struct {
 	ut8       []byte
 	ut16      []uint16
 	buf       []rune
-	scratch   []byte
+	seq       []rune // what followed the ESC of the sequence being read
 	csiParams []byte
 	csiInterm []byte
-	escaped   bool
+	oscBody   bool // the OSC being read has its number and first ';'
 	btnDown   bool // mouse button tracking for broken terms
 	state     inpState
-	strState  inpState // saved str state (needed for ST)
 	timer     *time.Timer
 	expire    time.Time
 	l         sync.Mutex
 	encBuf    []rune
 	evch      chan<- Event
-	rows      int // used for clipping mouse coordinates
-	cols      int // used for clipping mouse coordinates
+	stop      <-chan struct{} // closed when evch may no longer be read
+	rows      int             // used for clipping mouse coordinates
+	cols      int             // used for clipping mouse coordinates
 	surrogate rune
 	nested    *inputProcessor
 }
@@ -101,13 +114,20 @@ func (ip *inputProcessor) SetSize(w, h int) {
 		ip.l.Unlock()
 	}()
 }
+
+// setStop sets the channel whose closing releases a post that waits for room
+// in the event queue, so that the screen can shut down when no one reads it.
+func (ip *inputProcessor) setStop(stop <-chan struct{}) {
+	ip.l.Lock()
+	ip.stop = stop
+	if ip.nested != nil {
+		ip.nested.setStop(stop)
+	}
+	ip.l.Unlock()
+}
+
 func (ip *inputProcessor) post(ev Event) {
-	if ip.escaped {
-		ip.escaped = false
-		if ke, ok := ev.(*EventKey); ok {
-			ev = NewEventKey(ke.Key(), ke.Rune(), ke.Modifiers()|ModAlt)
-		}
-	} else if ke, ok := ev.(*EventKey); ok {
+	if ke, ok := ev.(*EventKey); ok {
 		switch ke.Key() {
 		case keyPasteStart:
 			ev = NewEventPaste(true)
@@ -116,22 +136,75 @@ func (ip *inputProcessor) post(ev Event) {
 		}
 	}
 
-	ip.evch <- ev
+	// While there is room the event is kept, also after a stop: it is input
+	// typed ahead, for when the screen is resumed.
+	select {
+	case ip.evch <- ev:
+		return
+	default:
+	}
+	select {
+	case ip.evch <- ev:
+	case <-ip.stop:
+	}
 }
 
-func (ip *inputProcessor) escTimeout() {
+// arm starts the timer that ends an unfinished sequence.
+func (ip *inputProcessor) arm() {
+	if ip.timer != nil {
+		ip.timer.Stop()
+		ip.timer = nil
+	}
+	if ip.state == inpStateInit || ip.nested != nil {
+		return
+	}
+	wait := seqStartWait
+	if (ip.state == inpStateCsi && len(ip.csiParams) > 0) || ip.oscBody {
+		wait = seqParamWait
+	}
+	ip.expire = time.Now().Add(wait)
+	ip.timer = time.AfterFunc(wait+10*time.Millisecond, ip.seqTimeout)
+}
+
+func (ip *inputProcessor) seqTimeout() {
 	ip.l.Lock()
 	defer ip.l.Unlock()
-	if ip.state == inpStateEsc && ip.expire.Before(time.Now()) {
-		// post it
-		doubled := ip.escaped // a second ESC was seen (ESC ESC with nothing after)
+	if ip.state == inpStateInit || !ip.expire.Before(time.Now()) {
+		return
+	}
+	if ip.oscBody && strings.HasPrefix(string(ip.seq), "]52;") {
+		// The rest of a clipboard report is lost.  It is not typed text,
+		// and must not be run as commands.
 		ip.state = inpStateInit
-		ip.escaped = false
+		return
+	}
+	ip.giveBack()
+}
+
+// giveBack ends a sequence that turned out not to be one: its bytes were
+// typed, and come out as keys.  As for any ESC with a character right after
+// it, the first is the character with ModAlt; with nothing after it, the ESC
+// is the Esc key.
+func (ip *inputProcessor) giveBack() {
+	seq, state := ip.seq, ip.state
+	ip.seq = nil
+	ip.state = inpStateInit
+	if len(seq) == 0 {
 		ip.post(NewEventKey(KeyEsc, 0, ModNone))
-		if doubled {
-			// A trailing ESC ESC is two Esc presses, not Alt+Esc: emit the second.
-			ip.post(NewEventKey(KeyEsc, 0, ModNone))
-		}
+		return
+	}
+	// treat as alt-key ... legacy emulators only (no CSI-u or other)
+	r, mod := seq[0], ModAlt
+	if r < ' ' {
+		mod |= ModCtrl
+		r += 0x60
+	}
+	ip.post(NewEventKey(KeyRune, r, mod))
+	for _, r := range seq[1:] {
+		ip.postRune(r)
+	}
+	if state == inpStateSt {
+		ip.post(NewEventKey(KeyEsc, 0, ModNone))
 	}
 }
 
@@ -426,182 +499,175 @@ var linuxFKeys = map[rune]Key{
 	'E': KeyF5,
 }
 
+// isKeypadSS3 reports whether SS3 r is a key of the VT100's keypad in
+// application mode, or E, the 5 key without Num Lock.  Typed text continues
+// with these letters, too: ESC O t h e.
+func isKeypadSS3(r rune) bool { return r == 'E' || r == 'M' || (r >= 'j' && r <= 'y') }
+
+// atEnd reports whether no text follows in what has been read: the input is
+// at its end, or another sequence starts.
+func (ip *inputProcessor) atEnd() bool { return len(ip.buf) == 0 || ip.buf[0] == '\x1b' }
+
 func (ip *inputProcessor) scan() {
-	for _, r := range ip.buf {
+	for len(ip.buf) > 0 {
+		r := ip.buf[0]
 		ip.buf = ip.buf[1:]
-		if r > 0x7F {
-			// 8-bit extended Unicode we just treat as such - this will swallow anything else queued up
-			ip.state = inpStateInit
+		ip.scanRune(r)
+	}
+	ip.arm()
+}
+
+// postRune posts the key of a character that is not part of a sequence.
+func (ip *inputProcessor) postRune(r rune) {
+	switch r {
+	case '\t':
+		ip.post(NewEventKey(KeyTab, 0, ModNone))
+	case '\b':
+		ip.post(NewEventKey(KeyBackspace, 0, ModNone))
+	case '\x7F':
+		// DEL is what the Backspace key sends on most terminals;
+		// keep it apart from ^H so applications can tell them apart.
+		ip.post(NewEventKey(KeyBackspace2, 0, ModNone))
+	case '\r':
+		ip.post(NewEventKey(KeyEnter, 0, ModNone))
+	default:
+		// Control keys - legacy handling
+		if r < ' ' {
+			ip.post(NewEventKey(KeyCtrlSpace+Key(r), 0, ModCtrl))
+		} else {
 			ip.post(NewEventKey(KeyRune, r, ModNone))
-			continue
-		}
-		switch ip.state {
-		case inpStateInit:
-			switch r {
-			case '\x1b':
-				// escape.. pending
-				ip.state = inpStateEsc
-				if len(ip.buf) == 0 && ip.nested == nil {
-					ip.expire = time.Now().Add(time.Millisecond * 50)
-					ip.timer = time.AfterFunc(time.Millisecond*60, ip.escTimeout)
-				}
-			case '\t':
-				ip.post(NewEventKey(KeyTab, 0, ModNone))
-			case '\b':
-				ip.post(NewEventKey(KeyBackspace, 0, ModNone))
-			case '\x7F':
-				// DEL is what the Backspace key sends on most terminals;
-				// keep it apart from ^H so applications can tell them apart.
-				ip.post(NewEventKey(KeyBackspace2, 0, ModNone))
-			case '\r':
-				ip.post(NewEventKey(KeyEnter, 0, ModNone))
-			default:
-				// Control keys - legacy handling
-				if r < ' ' {
-					ip.post(NewEventKey(KeyCtrlSpace+Key(r), 0, ModCtrl))
-				} else {
-					ip.post(NewEventKey(KeyRune, r, ModNone))
-				}
-			}
-		case inpStateEsc:
-			switch r {
-			case '[':
-				ip.state = inpStateCsi
-				ip.csiInterm = nil
-				ip.csiParams = nil
-			case ']':
-				ip.state = inpStateOsc
-				ip.scratch = nil
-			case 'N':
-				ip.state = inpStateSs2 // no known uses
-				ip.scratch = nil
-			case 'O':
-				ip.state = inpStateSs3
-				ip.scratch = nil
-			case 'X':
-				ip.state = inpStateSos
-				ip.scratch = nil
-			case '^':
-				ip.state = inpStatePm
-				ip.scratch = nil
-			case '_':
-				ip.state = inpStateApc
-				ip.scratch = nil
-			case '\\':
-				// string terminator reached, (orphaned?)
-				ip.state = inpStateInit
-			case '\t':
-				// Linux console only, does not conform to ECMA
-				ip.state = inpStateInit
-				ip.post(NewEventKey(KeyBacktab, 0, ModNone))
-			default:
-				if r == '\x1b' {
-					// leading ESC to capture alt
-					ip.escaped = true
-					// If this doubled ESC is the last byte available, it cannot be
-					// an Alt-prefixed sequence (nothing follows it), so arm the
-					// disambiguation timer just like a lone ESC. On timeout it is
-					// flushed as two Esc key presses rather than being stranded in
-					// the escape state forever. A byte arriving before the timer
-					// still forms Alt+<key> as usual.
-					if len(ip.buf) == 0 && ip.nested == nil {
-						ip.expire = time.Now().Add(time.Millisecond * 50)
-						ip.timer = time.AfterFunc(time.Millisecond*60, ip.escTimeout)
-					}
-				} else {
-					// treat as alt-key ... legacy emulators only (no CSI-u or other)
-					ip.state = inpStateInit
-					mod := ModAlt
-					if r < ' ' {
-						mod |= ModCtrl
-						r += 0x60
-					}
-					ip.post(NewEventKey(KeyRune, r, mod))
-				}
-			}
-		case inpStateCsi:
-			// usual case for incoming keys
-			if r == '\x1b' {
-				// Per ECMA-48 §5.3.1, ESC restarts the escape
-				// sequence machine from any intermediate state.
-				ip.state = inpStateEsc
-				if len(ip.buf) == 0 && ip.nested == nil {
-					ip.expire = time.Now().Add(time.Millisecond * 50)
-					ip.timer = time.AfterFunc(time.Millisecond*60, ip.escTimeout)
-				}
-			} else if r >= 0x30 && r <= 0x3F { // parameter bytes
-				ip.csiParams = append(ip.csiParams, byte(r))
-			} else if r >= 0x20 && r <= 0x2F { // intermediate bytes, rarely used
-				ip.csiInterm = append(ip.csiInterm, byte(r))
-			} else if r >= 0x40 && r <= 0x7F { // final byte
-				ip.handleCsi(r, ip.csiParams, ip.csiInterm)
-			} else {
-				// bad parse, just swallow it all
-				ip.state = inpStateInit
-			}
-		case inpStateSs2:
-			// No known uses for SS2
-			ip.state = inpStateInit
-
-		case inpStateSs3: // typically application mode keys or older terminals
-			ip.state = inpStateInit
-			if r == '\x1b' {
-				// Per ECMA-48 §5.3.1, ESC restarts the escape
-				// sequence machine from any intermediate state.
-				ip.state = inpStateEsc
-				if len(ip.buf) == 0 && ip.nested == nil {
-					ip.expire = time.Now().Add(time.Millisecond * 50)
-					ip.timer = time.AfterFunc(time.Millisecond*60, ip.escTimeout)
-				}
-			} else if k, ok := ss3Keys[r]; ok {
-				ip.post(NewEventKey(k, 0, ModNone))
-			}
-
-		case inpStatePm, inpStateApc, inpStateSos, inpStateDcs: // these we just eat
-			switch r {
-			case '\x1b':
-				ip.strState = ip.state
-				ip.state = inpStateSt
-			case '\x07': // bell - some send this instead of ST
-				ip.state = inpStateInit
-			}
-
-		case inpStateOsc: // not sure if used
-			switch r {
-			case '\x1b':
-				ip.strState = ip.state
-				ip.state = inpStateSt
-			case '\x07':
-				ip.handleOsc(string(ip.scratch))
-			default:
-				ip.scratch = append(ip.scratch, byte(r&0x7f))
-			}
-		case inpStateSt:
-			if r == '\\' || r == '\x07' {
-				ip.state = inpStateInit
-				switch ip.strState {
-				case inpStateOsc:
-					ip.handleOsc(string(ip.scratch))
-				case inpStatePm, inpStateApc, inpStateSos, inpStateDcs:
-					ip.state = inpStateInit
-				}
-			} else {
-				ip.scratch = append(ip.scratch, '\x1b', byte(r))
-				ip.state = ip.strState
-			}
-		case inpStateLFK:
-			// linux console does not follow ECMA
-			if k, ok := linuxFKeys[r]; ok {
-				ip.post(NewEventKey(k, 0, ModNone))
-			}
-			ip.state = inpStateInit
 		}
 	}
 }
 
-func (ip *inputProcessor) handleOsc(str string) {
+// scanRune takes one character of input.  Text may follow an Esc key in the
+// same read, so what does not turn out to be a sequence is not dropped: it is
+// given back as keys.  In particular SS2, SOS, PM and APC (ESC N, X, ^ and _)
+// and a stray ST (ESC \) are taken as keys, because no terminal sends them
+// unasked.
+func (ip *inputProcessor) scanRune(r rune) {
+	if r == '\x1b' {
+		// ESC starts a new sequence from any state (ECMA-48 5.3.1), except
+		// that it may begin the terminator of an OSC.
+		switch ip.state {
+		case inpStateInit:
+		case inpStateOsc:
+			ip.state = inpStateSt
+			return
+		default:
+			ip.giveBack()
+		}
+		ip.state = inpStateEsc
+		ip.seq = nil
+		ip.oscBody = false
+		return
+	}
+
+	switch ip.state {
+	case inpStateInit:
+		ip.postRune(r)
+	case inpStateEsc:
+		ip.seq = append(ip.seq, r)
+		switch r {
+		case '[':
+			ip.state = inpStateCsi
+			ip.csiInterm = nil
+			ip.csiParams = nil
+		case ']':
+			ip.state = inpStateOsc
+		case 'O':
+			ip.state = inpStateSs3
+		default:
+			// Also ESC TAB, which the Linux console sends for Shift-Tab
+			// (not ECMA): it cannot be told from an Esc and a Tab.
+			ip.giveBack()
+		}
+	case inpStateCsi:
+		// usual case for incoming keys
+		if r >= 0x30 && r <= 0x3F { // parameter bytes
+			ip.csiParams = append(ip.csiParams, byte(r))
+			ip.seq = append(ip.seq, r)
+		} else if r >= 0x20 && r <= 0x2F { // intermediate bytes, rarely used
+			ip.csiInterm = append(ip.csiInterm, byte(r))
+			ip.seq = append(ip.seq, r)
+		} else if r >= 0x40 && r <= 0x7E { // final byte
+			ip.seq = append(ip.seq, r)
+			// An unknown sequence with parameters is swallowed, and so is
+			// the keypad's 5 key without Num Lock (CSI E); without
+			// parameters it is as likely text.
+			if !ip.handleCsi(r, ip.csiParams, ip.csiInterm) &&
+				len(ip.csiParams) == 0 && !(r == 'E' && ip.atEnd()) {
+				ip.giveBack()
+			}
+		} else {
+			ip.giveBack()
+			ip.scanRune(r)
+		}
+
+	case inpStateSs3: // typically application mode keys or older terminals
+		k, known := ss3Keys[r]
+		if isKeypadSS3(r) {
+			// A keypad key, unless text goes on after it.  One we have no
+			// key for is swallowed.
+			if ip.atEnd() {
+				ip.state = inpStateInit
+				if known {
+					ip.post(NewEventKey(k, 0, ModNone))
+				}
+				return
+			}
+			known = false
+		}
+		if known {
+			ip.state = inpStateInit
+			ip.post(NewEventKey(k, 0, ModNone))
+		} else {
+			ip.giveBack()
+			ip.scanRune(r)
+		}
+
+	case inpStateOsc:
+		// A report is a number, a ';' and printable text.  What does not
+		// begin like one was typed: ]] is a vi command.
+		started := len(ip.seq) > 1 // a digit has been seen
+		switch {
+		case r == '\x07' && ip.oscBody: // bell - some send this instead of ST
+			ip.handleOsc()
+		case ip.oscBody && r >= ' ' && r <= '~',
+			r >= '0' && r <= '9':
+			ip.seq = append(ip.seq, r)
+		case r == ';' && started:
+			ip.seq = append(ip.seq, r)
+			ip.oscBody = true
+		default:
+			ip.giveBack()
+			ip.scanRune(r)
+		}
+	case inpStateSt:
+		if (r == '\\' || r == '\x07') && ip.oscBody {
+			ip.handleOsc()
+		} else {
+			// not a terminator: the ESC starts a sequence of its own
+			ip.state = inpStateOsc
+			ip.giveBack()
+			ip.scanRune('\x1b')
+			ip.scanRune(r)
+		}
+	case inpStateLFK:
+		// linux console does not follow ECMA
+		if k, ok := linuxFKeys[r]; ok {
+			ip.state = inpStateInit
+			ip.post(NewEventKey(k, 0, ModNone))
+		} else {
+			ip.giveBack()
+			ip.scanRune(r)
+		}
+	}
+}
+
+func (ip *inputProcessor) handleOsc() {
 	ip.state = inpStateInit
-	if content, ok := strings.CutPrefix(str, "52;c;"); ok {
+	if content, ok := strings.CutPrefix(string(ip.seq), "]52;c;"); ok {
 		decoded := make([]byte, base64.StdEncoding.DecodedLen(len(content)))
 		if count, err := base64.StdEncoding.Decode(decoded, []byte(content)); err == nil {
 			ip.post(NewEventClipboard(decoded[:count]))
@@ -746,6 +812,7 @@ func (ip *inputProcessor) handleWinKey(P []int) {
 		if ip.nested == nil {
 			ip.nested = &inputProcessor{
 				evch: ip.evch,
+				stop: ip.stop,
 				rows: ip.rows,
 				cols: ip.cols,
 			}
@@ -813,14 +880,16 @@ func (ip *inputProcessor) handleWinKey(P []int) {
 	}
 }
 
-func (ip *inputProcessor) handleCsi(mode rune, params []byte, intermediate []byte) {
+// handleCsi posts the event of a complete CSI sequence.  It reports false when
+// it does not know the sequence.
+func (ip *inputProcessor) handleCsi(mode rune, params []byte, intermediate []byte) bool {
 
 	// reset state
 	ip.state = inpStateInit
 
 	if len(intermediate) != 0 {
 		// we don't know what to do with these for now
-		return
+		return false
 	}
 
 	var parts []string
@@ -851,20 +920,21 @@ func (ip *inputProcessor) handleCsi(mode rune, params []byte, intermediate []byt
 		switch mode {
 		case 'm', 'M': // mouse event, we only do SGR tracking
 			ip.handleMouse(mode, P)
+			return true
 		}
 	}
 
 	switch mode {
 	case 'I': // focus in
 		ip.post(NewEventFocus(true))
-		return
+		return true
 	case 'O': // focus out
 		ip.post(NewEventFocus(false))
-		return
+		return true
 	case '[':
 		// linux console F-key - CSI-[ modifies next key
 		ip.state = inpStateLFK
-		return
+		return true
 	case 'u':
 		// CSI-u kitty keyboard protocol
 		if len(P) > 0 && !hasLT {
@@ -881,19 +951,20 @@ func (ip *inputProcessor) handleCsi(mode rune, params []byte, intermediate []byt
 				mod = calcModifier(P[1])
 			}
 			ip.post(NewEventKey(key, chr, mod))
+			return true
 		}
-		return
+		return false
 	case '_':
 		if len(intermediate) == 0 && len(P) > 0 {
 			ip.handleWinKey(P)
-			return
+			return true
 		}
 	case '~':
 		if len(intermediate) == 0 && len(P) >= 2 {
 			mod := calcModifier(P[1])
 			if ks, ok := csiAllKeys[csiParamMode{M: mode, P: P0}]; ok {
 				ip.post(NewEventKey(ks.Key, 0, mod))
-				return
+				return true
 			}
 			if P0 == 27 && len(P) > 2 && P[2] > 0 && P[2] <= 0xff {
 				if P[2] < ' ' || P[2] == 0x7F {
@@ -901,7 +972,7 @@ func (ip *inputProcessor) handleCsi(mode rune, params []byte, intermediate []byt
 				} else {
 					ip.post(NewEventKey(KeyRune, rune(P[2]), mod))
 				}
-				return
+				return true
 			}
 		}
 	}
@@ -914,15 +985,15 @@ func (ip *inputProcessor) handleCsi(mode rune, params []byte, intermediate []byt
 			ks.Key = KeyDelete // aixterm hack - conflicts with kitty protocol
 		}
 		ip.post(NewEventKey(ks.Key, 0, ks.Mod))
-		return
+		return true
 	}
 
 	// this might have been an SS3 style key with modifiers applied
 	if k, ok := ss3Keys[mode]; ok && P0 == 1 && len(P) > 1 {
 		ip.post(NewEventKey(k, 0, calcModifier(P[1])))
-		return
+		return true
 	}
-	// if we got here we just swallow the unknown sequence
+	return false
 }
 
 func (ip *inputProcessor) ScanUTF8(b []byte) {
@@ -937,9 +1008,8 @@ func (ip *inputProcessor) ScanUTF8(b []byte) {
 			ip.ut8 = ip.ut8[1:]
 		} else {
 			r, len := utf8.DecodeRune(ip.ut8)
-			if r == utf8.RuneError {
-				r = rune(ip.ut8[0])
-				len = 1
+			if r == utf8.RuneError && len == 1 {
+				r = RawByteBase + rune(ip.ut8[0])
 			}
 			ip.buf = append(ip.buf, r)
 			ip.ut8 = ip.ut8[len:]
