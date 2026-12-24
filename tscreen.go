@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -141,6 +142,7 @@ type tScreen struct {
 	mouse          []byte
 	clear          bool
 	clrEol         string // clr_eol (CSI K), used to erase blank line tails
+	scrolls        string // row moves made by Scroll, sent by the next draw
 	cursorx        int
 	cursory        int
 	acs            map[rune]string
@@ -639,6 +641,12 @@ func (t *tScreen) drawCell(x, y int) int {
 		// adjacent single cells with a wide rune would leave an image
 		// of the second cell.  This is a workaround for buggy terminals.
 		t.writeString("  \b\b")
+	} else if width > 1 && x+width == t.w && y < t.h-1 {
+		// The same at the right edge, where backspace cannot be used: the
+		// cursor may be waiting to wrap. Not on the last row, which a terminal
+		// that wraps at once would scroll.
+		t.writeString("  ")
+		t.TPuts(ti.TGoto(x, y))
 	}
 
 	t.writeString(str)
@@ -710,7 +718,7 @@ func (t *tScreen) anyDirty() bool {
 // about the cursor changing (visibility, shape, color) is left to a full frame.
 func (t *tScreen) drawCursorOnly() bool {
 	want, sent := t.wantCursor(), t.sentCursor
-	if t.clear || !sent.valid || want.visible != sent.visible ||
+	if t.scrolls != "" || t.clear || !sent.valid || want.visible != sent.visible ||
 		want.style != sent.style || want.color != sent.color || t.anyDirty() {
 		return false
 	}
@@ -842,7 +850,12 @@ func (t *tScreen) draw() {
 
 	if t.clear {
 		t.clearScreen()
+	} else if t.scrolls != "" {
+		t.TPuts(t.ti.AttrOff) // the emptied rows take the current background
+		t.TPuts(t.exitUrl)
+		t.writeString(t.scrolls)
 	}
+	t.scrolls = ""
 
 	for y := 0; y < t.h; y++ {
 		// Erase, rather than space-fill, a dirty trailing run of blank cells:
@@ -888,6 +901,59 @@ func (t *tScreen) draw() {
 	t.showCursor()
 
 	_, _ = t.buf.WriteTo(t.tty)
+}
+
+// canScroll reports whether the terminal is known to have a scrolling region
+// (DECSTBM) and to insert and delete lines in it. (goterm is the headless
+// emulator govi is tested on.)
+func (t *tScreen) canScroll() bool {
+	if t.ti.XTermLike {
+		return true
+	}
+	for _, p := range []string{"screen", "tmux", "linux", "foot", "vt102", "vt220", "vt320", "vt4", "goterm"} {
+		if strings.HasPrefix(t.ti.Name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// Scroll moves the contents of rows top through bottom up by n rows, or down by
+// -n rows if n is negative, and blanks the rows left empty. The terminal moves
+// the text itself at the next Show, so an application that has scrolled its
+// text sends only the rows that came into view, not the whole screen.
+//
+// Call it before drawing the new contents, and then draw all of them as usual:
+// Scroll only makes the drawing cheaper. It returns false, having done nothing,
+// when the terminal cannot do it or when it is not known that the rows on the
+// terminal are those in the cell buffer (something in them was drawn since the
+// last Show). It is not part of Screen; use a type assertion to find it.
+func (t *tScreen) Scroll(top, bottom, n int) bool {
+	t.Lock()
+	defer t.Unlock()
+	rows := n
+	if rows < 0 {
+		rows = -rows
+	}
+	if t.fini || !t.running || t.clear || t.style != StyleDefault || !t.canScroll() {
+		return false
+	}
+	if w, h := t.cells.Size(); w != t.w || h != t.h {
+		return false
+	}
+	if top < 0 || bottom >= t.h || n == 0 || rows > bottom-top || !t.cells.settled(top, bottom) {
+		return false
+	}
+	t.cells.scroll(top, bottom, n)
+
+	// Inserting and deleting lines, rather than moving the cursor past the
+	// edge of the region, puts nothing in the terminal's scrollback.
+	op := 'M'
+	if n < 0 {
+		op = 'L'
+	}
+	t.scrolls += fmt.Sprintf("\x1b[%d;%dr\x1b[%d;1H\x1b[%d%c\x1b[r", top+1, bottom+1, top+1, rows, op)
+	return true
 }
 
 // cellErasable reports whether cell (x,y) would render identically to an erased
@@ -1331,6 +1397,7 @@ func (t *tScreen) engage() error {
 	t.Lock()
 	defer t.Unlock()
 	t.sentCursor = cursorState{} // whoever had the terminal may have changed it
+	t.scrolls = ""
 	if t.tty == nil {
 		return ErrNoScreen
 	}

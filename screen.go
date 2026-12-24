@@ -410,6 +410,13 @@ func (b *baseScreen) Put(x int, y int, str string, style Style) (remain string, 
 	return cells.Put(x, y, str, style)
 }
 
+// Scroll moves rows of the screen, if the underlying screen can do so. See
+// tScreen.Scroll. It is not part of Screen; use a type assertion to find it.
+func (b *baseScreen) Scroll(top, bottom, n int) bool {
+	s, ok := b.screenImpl.(interface{ Scroll(top, bottom, n int) bool })
+	return ok && s.Scroll(top, bottom, n)
+}
+
 func (b *baseScreen) PutStrStyled(x int, y int, str string, style Style) {
 	cells := b.GetCells()
 	b.Lock()

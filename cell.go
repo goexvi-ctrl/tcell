@@ -242,6 +242,49 @@ func (cb *CellBuffer) Resize(w, h int) {
 	cb.w = w
 }
 
+// settled reports whether rows top through bottom hold just what was last drawn
+// of them, with no cell locked. The column after a wide cell is kept dirty on
+// purpose and never drawn, so it does not count.
+func (cb *CellBuffer) settled(top, bottom int) bool {
+	for y := top; y <= bottom; y++ {
+		wide := 0
+		for x := 0; x < cb.w; x++ {
+			c := &cb.cells[y*cb.w+x]
+			if c.lock {
+				return false
+			}
+			if wide > 0 {
+				wide--
+				continue
+			}
+			if cb.Dirty(x, y) {
+				return false
+			}
+			wide = c.width - 1
+		}
+	}
+	return true
+}
+
+// scroll moves rows top through bottom up by n rows (down if n is negative),
+// what was last drawn of them included, and leaves the emptied rows blank and
+// clean.
+func (cb *CellBuffer) scroll(top, bottom, n int) {
+	region := cb.cells[top*cb.w : (bottom+1)*cb.w]
+	k := n * cb.w
+	var empty []cell
+	if n > 0 {
+		copy(region, region[k:])
+		empty = region[len(region)-k:]
+	} else {
+		copy(region[-k:], region)
+		empty = region[:-k]
+	}
+	for i := range empty {
+		empty[i] = cell{currStr: " ", lastStr: " ", width: 1}
+	}
+}
+
 // Fill fills the entire cell buffer array with the specified character
 // and style.  Normally choose ' ' to clear the screen.  This API doesn't
 // support combining characters, or characters with a width larger than one.
